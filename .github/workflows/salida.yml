@@ -1,0 +1,131 @@
+name: Marcaje Salida Buk
+
+on:
+  workflow_dispatch:
+    inputs:
+      argumento:
+        description: 'Argumento opcional'
+        required: false
+        default: ''
+  schedule:
+    # Ventana vespertina unificada Lunes a Viernes (objetivo 18:01 PM Chile) + rescate matutino
+    - cron: '10 6,8,10,12 * * 1-5'
+    - cron: '15 16,17,18,19,20 * * 1-5'
+    - cron: '45 18,19,20 * * 1-5'
+    - cron: '1 21,22 * * 1-5'
+    - cron: '30 22,23 * * 1-5'
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: marcaje-salida-buk
+  cancel-in-progress: false
+
+jobs:
+  marcar-salida:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      TZ: America/Santiago
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+      BUK_USER: ${{ secrets.BUK_USER }}
+      BUK_PASS: ${{ secrets.BUK_PASS }}
+
+    steps:
+      - name: Verificar ventana horaria y estado diario
+        id: verificar
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ARG: ${{ github.event.inputs.argumento }}
+        run: |
+          FECHA_HOY=$(date +%Y-%m-%d)
+          DIA_SEMANA=$(date +%u)
+          HORA_MIN=$(date +%H%M)
+          HORA_LEGIBLE=$(date '+%Y-%m-%d %H:%M:%S %Z')
+          echo "Verificando SALIDA en Chile: $HORA_LEGIBLE (dia=$DIA_SEMANA, hhmm=$HORA_MIN, evento=$EVENT_NAME)"
+          echo "fecha_hoy=$FECHA_HOY" >> $GITHUB_OUTPUT
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [[ "$INPUT_ARG" == *"--test"* || "$INPUT_ARG" == *"--forzar-hora"* || "$INPUT_ARG" == *"--ahora"* ]]; then
+            echo "Ejecución manual de prueba/forzada detectada. Continuando..."
+            echo "ejecutar=true" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          if [ "$DIA_SEMANA" -gt 5 ]; then
+            echo "Fin de semana detectado. Omitiendo."
+            echo "ejecutar=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          HORA_NUM=$((10#$HORA_MIN))
+
+          # Si un cron de SALIDA despierta en ventana matutina de ENTRADA (02:00 - 12:30),
+          # rescatar ENTRADA via workflow_dispatch si aún no se ha marcado ni hay un job activo.
+          if [ "$HORA_NUM" -ge 200 ] && [ "$HORA_NUM" -le 1230 ]; then
+            ENTRADA_ARTIFACT="marcaje-exitoso-ENTRADA-${FECHA_HOY}"
+            ENTRADA_DONE=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${ENTRADA_ARTIFACT}" --jq '.total_count' 2>/dev/null || echo "0")
+            if [ "$ENTRADA_DONE" = "0" ] || [ -z "$ENTRADA_DONE" ]; then
+              ENTRADA_ACTIVE=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows/entrada.yml/runs?per_page=10" --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "requested" or .status == "pending")] | length' 2>/dev/null || echo "0")
+              if [ "$ENTRADA_ACTIVE" = "0" ]; then
+                echo "Rescate cruzado: disparando entrada.yml via workflow_dispatch..."
+                gh workflow run entrada.yml --ref main || true
+              fi
+            fi
+          fi
+
+          VENTANA_INICIO=1235
+          VENTANA_FIN=2330
+
+          if [ "$HORA_NUM" -lt "$VENTANA_INICIO" ] || [ "$HORA_NUM" -gt "$VENTANA_FIN" ]; then
+            echo "Fuera de ventana de SALIDA ($VENTANA_INICIO - $VENTANA_FIN). Omitiendo."
+            echo "ejecutar=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          ARTIFACT_NAME="marcaje-exitoso-SALIDA-${FECHA_HOY}"
+          COUNT=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${ARTIFACT_NAME}" --jq '.total_count' 2>/dev/null || echo "0")
+          if [ "$COUNT" != "0" ] && [ -n "$COUNT" ]; then
+            echo "SALIDA ya registrada hoy ($FECHA_HOY). Omitiendo duplicado."
+            echo "ejecutar=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          echo "Dentro de ventana válida y sin marcaje previo hoy. Ejecutando..."
+          echo "ejecutar=true" >> $GITHUB_OUTPUT
+
+      - name: Descargar código del repositorio
+        if: steps.verificar.outputs.ejecutar == 'true'
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        if: steps.verificar.outputs.ejecutar == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Instalar dependencias
+        if: steps.verificar.outputs.ejecutar == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Ejecutar Marcaje Salida
+        if: steps.verificar.outputs.ejecutar == 'true'
+        run: python Marcaje.py SALIDA ${{ github.event.inputs.argumento }}
+
+      - name: Relevo automático
+        if: steps.verificar.outputs.ejecutar == 'true' && success() && hashFiles('reencolar_workflow.txt') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run salida.yml --ref main
+
+      - name: Registrar marcador diario
+        if: steps.verificar.outputs.ejecutar == 'true' && success() && hashFiles('marcaje_exitoso.txt') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: marcaje-exitoso-SALIDA-${{ steps.verificar.outputs.fecha_hoy }}
+          path: marcaje_exitoso.txt
+          retention-days: 7
+          overwrite: true

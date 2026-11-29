@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.env
+marcaje_exitoso.txt
+reencolar_workflow.txt
