@@ -68,13 +68,13 @@ def obtener_configuracion_horario(dia_semana, tipo_accion):
     if tipo_accion == "ENTRADA":
         return {
             "objetivo_h": 8, "objetivo_m": 58,
-            "inicio_espera_h": 2, "inicio_espera_m": 0,
-            "limite_h": 12, "limite_m": 30,
+            "inicio_espera_h": 7, "inicio_espera_m": 30,
+            "limite_h": 13, "limite_m": 0,
         }
     else:
         return {
             "objetivo_h": 18, "objetivo_m": 1,
-            "inicio_espera_h": 12, "inicio_espera_m": 35,
+            "inicio_espera_h": 16, "inicio_espera_m": 30,
             "limite_h": 23, "limite_m": 30,
         }
 

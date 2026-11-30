@@ -8,11 +8,11 @@ on:
         required: false
         default: ''
   schedule:
-    # Ventana matutina unificada Lunes a Viernes (objetivo 08:58 AM Chile) + rescate vespertino
-    - cron: '15 5,6,7,8,9,10,11 * * 1-5'
-    - cron: '45 8,9,10,11 * * 1-5'
-    - cron: '58 11,12 * * 1-5'
-    - cron: '25 13,16,18,20 * * 1-5'
+    # Ventana matutina Lunes a Viernes (objetivo 08:58 AM Chile, cubre CLST UTC-3 y CLT UTC-4)
+    # Minutos :13 y :43 para evitar congestión en punto en GitHub Actions
+    - cron: '13,43 10,11,12,13,14,15 * * 1-5'
+    # Rescate cruzado vespertino para salida.yml
+    - cron: '23 19,21 * * 1-5'
 
 permissions:
   actions: write
@@ -61,23 +61,22 @@ jobs:
 
           HORA_NUM=$((10#$HORA_MIN))
 
-          VENTANA_INICIO=200
-          VENTANA_FIN=1230
+          VENTANA_INICIO=730
+          VENTANA_FIN=1300
 
           ARTIFACT_NAME="marcaje-exitoso-ENTRADA-${FECHA_HOY}"
           COUNT=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${ARTIFACT_NAME}" --jq '.total_count' 2>/dev/null || echo "0")
 
-          # Si un cron de ENTRADA despierta en ventana de SALIDA (12:35 - 23:30),
-          # o si ENTRADA ya fue marcada hoy y estamos desde las 12:35 en adelante,
+          # Si un cron de ENTRADA despierta en ventana de SALIDA (16:30 - 23:30),
           # rescatar SALIDA via workflow_dispatch si aún no se ha marcado ni hay un job activo.
-          if [ "$HORA_NUM" -ge 1235 ] && [ "$HORA_NUM" -le 2330 ]; then
+          if [ "$HORA_NUM" -ge 1630 ] && [ "$HORA_NUM" -le 2330 ]; then
             SALIDA_ARTIFACT="marcaje-exitoso-SALIDA-${FECHA_HOY}"
             SALIDA_DONE=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${SALIDA_ARTIFACT}" --jq '.total_count' 2>/dev/null || echo "0")
             if [ "$SALIDA_DONE" = "0" ] || [ -z "$SALIDA_DONE" ]; then
               SALIDA_ACTIVE=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows/salida.yml/runs?per_page=10" --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "requested" or .status == "pending")] | length' 2>/dev/null || echo "0")
               if [ "$SALIDA_ACTIVE" = "0" ]; then
                 echo "Rescate cruzado: disparando salida.yml via workflow_dispatch..."
-                gh workflow run salida.yml --ref main || true
+                gh workflow run salida.yml -R "${GITHUB_REPOSITORY}" --ref main || echo "Advertencia: falló rescate cruzado de salida.yml"
               fi
             fi
           fi
@@ -120,7 +119,7 @@ jobs:
         if: steps.verificar.outputs.ejecutar == 'true' && success() && hashFiles('reencolar_workflow.txt') != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh workflow run entrada.yml --ref main
+        run: gh workflow run entrada.yml -R "${GITHUB_REPOSITORY}" --ref main
 
       - name: Registrar marcador diario
         if: steps.verificar.outputs.ejecutar == 'true' && success() && hashFiles('marcaje_exitoso.txt') != ''
