@@ -1,0 +1,155 @@
+name: Marcaje Buk (plantilla reutilizable)
+
+on:
+  workflow_call:
+    inputs:
+      accion:
+        description: 'ENTRADA o SALIDA'
+        required: true
+        type: string
+      workflow_propio:
+        description: 'Archivo del workflow que llama (para el relevo automático)'
+        required: true
+        type: string
+      ventana_inicio:
+        description: 'Inicio de la ventana válida (HHMM, hora de Chile)'
+        required: true
+        type: number
+      ventana_fin:
+        description: 'Fin de la ventana válida (HHMM, hora de Chile)'
+        required: true
+        type: number
+      rescate_accion:
+        description: 'Acción opuesta a rescatar si el cron despierta en su ventana'
+        required: true
+        type: string
+      rescate_workflow:
+        description: 'Archivo del workflow opuesto'
+        required: true
+        type: string
+      rescate_inicio:
+        required: true
+        type: number
+      rescate_fin:
+        required: true
+        type: number
+      argumento:
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  marcar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      TZ: America/Santiago
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+      ACCION: ${{ inputs.accion }}
+      ARGUMENTO: ${{ inputs.argumento }}
+
+    steps:
+      - name: Verificar ventana horaria y estado diario
+        id: verificar
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          VENTANA_INICIO: ${{ inputs.ventana_inicio }}
+          VENTANA_FIN: ${{ inputs.ventana_fin }}
+          RESCATE_ACCION: ${{ inputs.rescate_accion }}
+          RESCATE_WORKFLOW: ${{ inputs.rescate_workflow }}
+          RESCATE_INICIO: ${{ inputs.rescate_inicio }}
+          RESCATE_FIN: ${{ inputs.rescate_fin }}
+        run: |
+          FECHA_HOY=$(date +%Y-%m-%d)
+          DIA_SEMANA=$(date +%u)
+          HORA_MIN=$(date +%H%M)
+          echo "Verificando $ACCION en Chile: $(date '+%Y-%m-%d %H:%M:%S %Z') (día=$DIA_SEMANA, hhmm=$HORA_MIN, evento=$EVENT_NAME)"
+          echo "fecha_hoy=$FECHA_HOY" >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [[ "$ARGUMENTO" == *"--test"* || "$ARGUMENTO" == *"--forzar-hora"* || "$ARGUMENTO" == *"--ahora"* ]]; then
+            echo "Ejecución manual de prueba o forzada detectada. Continuando..."
+            echo "ejecutar=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$DIA_SEMANA" -gt 5 ]; then
+            echo "Fin de semana detectado. Omitiendo."
+            echo "ejecutar=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          HORA_NUM=$((10#$HORA_MIN))
+
+          contar_artifact() {
+            gh api "/repos/${GITHUB_REPOSITORY}/actions/artifacts?name=marcaje-exitoso-$1-${FECHA_HOY}" --jq '.total_count' 2>/dev/null || echo "0"
+          }
+
+          # Si el cron despierta en la ventana de la acción opuesta, se rescata vía workflow_dispatch
+          # cuando aún no se ha marcado y no hay un job activo.
+          if [ "$HORA_NUM" -ge "$RESCATE_INICIO" ] && [ "$HORA_NUM" -le "$RESCATE_FIN" ]; then
+            RESCATE_HECHO=$(contar_artifact "$RESCATE_ACCION")
+            if [ "$RESCATE_HECHO" = "0" ] || [ -z "$RESCATE_HECHO" ]; then
+              RESCATE_ACTIVO=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows/${RESCATE_WORKFLOW}/runs?per_page=10" --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "requested" or .status == "pending")] | length' 2>/dev/null || echo "0")
+              if [ "$RESCATE_ACTIVO" = "0" ]; then
+                echo "Rescate cruzado: disparando ${RESCATE_WORKFLOW} vía workflow_dispatch..."
+                gh workflow run "$RESCATE_WORKFLOW" -R "${GITHUB_REPOSITORY}" --ref main || echo "Advertencia: falló el rescate cruzado de ${RESCATE_WORKFLOW}"
+              fi
+            fi
+          fi
+
+          if [ "$HORA_NUM" -lt "$VENTANA_INICIO" ] || [ "$HORA_NUM" -gt "$VENTANA_FIN" ]; then
+            echo "Fuera de la ventana de $ACCION ($VENTANA_INICIO - $VENTANA_FIN). Omitiendo."
+            echo "ejecutar=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          COUNT=$(contar_artifact "$ACCION")
+          if [ "$COUNT" != "0" ] && [ -n "$COUNT" ]; then
+            echo "$ACCION ya registrada hoy ($FECHA_HOY). Omitiendo duplicado."
+            echo "ejecutar=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Dentro de la ventana válida y sin marcaje previo hoy. Ejecutando..."
+          echo "ejecutar=true" >> "$GITHUB_OUTPUT"
+
+      - name: Descargar código del repositorio
+        if: steps.verificar.outputs.ejecutar == 'true'
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        if: steps.verificar.outputs.ejecutar == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Instalar dependencias
+        if: steps.verificar.outputs.ejecutar == 'true'
+        run: pip install --disable-pip-version-check --quiet -r requirements.txt
+
+      - name: Ejecutar marcaje
+        if: steps.verificar.outputs.ejecutar == 'true'
+        env:
+          BUK_USER: ${{ secrets.BUK_USER }}
+          BUK_PASS: ${{ secrets.BUK_PASS }}
+        run: |
+          # shellcheck disable=SC2086
+          python Marcaje.py "$ACCION" $ARGUMENTO
+
+      - name: Relevo automático
+        if: steps.verificar.outputs.ejecutar == 'true' && success() && hashFiles('reencolar_workflow.txt') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW_PROPIO: ${{ inputs.workflow_propio }}
+        run: gh workflow run "$WORKFLOW_PROPIO" -R "${GITHUB_REPOSITORY}" --ref main
+
+      - name: Registrar marcador diario
+        if: steps.verificar.outputs.ejecutar == 'true' && success() && hashFiles('marcaje_exitoso.txt') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: marcaje-exitoso-${{ inputs.accion }}-${{ steps.verificar.outputs.fecha_hoy }}
+          path: marcaje_exitoso.txt
+          retention-days: 7
+          overwrite: true

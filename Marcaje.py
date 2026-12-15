@@ -8,16 +8,38 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 import holidays
 from selenium import webdriver
+from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 
 ZONA_CHILE = ZoneInfo("America/Santiago")
 MAX_SEGUNDOS_ESPERA_POR_JOB = 19800
 SEGUNDOS_TRAMO_RELEVO = 12600
+SONDEO = 0.25
 _DEFAULT_PORTAL_B64 = "aHR0cHM6Ly9tb3JhdGVjaG5vbG9neS5idWsuY2wvdXNlcnMvc2lnbl9pbg=="
+
+SELECTOR_BOTONES = "button[ic-post-to*='sentido=']"
+SELECTOR_PASSWORD = "input[type='password'], #user_password"
+RUTAS_LOGIN = ("/users/login", "/users/sign_in")
+
+# Único JavaScript del bot: notifica los cambios del campo (si se entrega) y envía el formulario.
+JS_ENVIAR_FORMULARIO = """
+var campo = arguments[0];
+if (campo) {
+  ['input', 'change', 'blur'].forEach(function (t) {
+    campo.dispatchEvent(new Event(t, {bubbles: true}));
+  });
+}
+var form = (campo && campo.form) || document.querySelector('form');
+var raiz = form || document;
+var btn = raiz.querySelector("input[type='submit'][name='commit'], input[type='submit'], button[type='submit']");
+if (btn) { btn.removeAttribute('disabled'); btn.click(); return true; }
+if (form) { form.submit(); return true; }
+return false;
+"""
 
 
 def ahora_chile():
@@ -44,39 +66,29 @@ def enmascarar_en_github(valores):
             print(f"::add-mask::{val.strip()}", flush=True)
 
 
-def marcar_exito_diario(tipo_accion):
+def escribir_archivo_marca(nombre, contenido, descripcion):
     try:
-        fecha_str = ahora_chile().strftime("%Y-%m-%d")
-        with open("marcaje_exitoso.txt", "w", encoding="utf-8") as f:
-            f.write(f"{tipo_accion}:{fecha_str}\n")
-        log(f"Archivo marcaje_exitoso.txt generado ({tipo_accion}:{fecha_str}).")
+        with open(nombre, "w", encoding="utf-8") as f:
+            f.write(f"{contenido}\n")
+        log(f"{descripcion} ({nombre}: {contenido}).")
     except Exception as e:
-        log(f"Advertencia al escribir marcaje_exitoso.txt: {e}")
+        log(f"Advertencia al escribir {nombre}: {e}")
+
+
+def marcar_exito_diario(tipo_accion):
+    fecha_str = ahora_chile().strftime("%Y-%m-%d")
+    escribir_archivo_marca("marcaje_exitoso.txt", f"{tipo_accion}:{fecha_str}", "Marcador diario generado")
 
 
 def solicitar_relevo_workflow(tipo_accion):
-    try:
-        with open("reencolar_workflow.txt", "w", encoding="utf-8") as f:
-            f.write(f"{tipo_accion}\n")
-        log(f"Relevo solicitado en reencolar_workflow.txt para {tipo_accion}.")
-    except Exception as e:
-        log(f"Advertencia al escribir reencolar_workflow.txt: {e}")
+    escribir_archivo_marca("reencolar_workflow.txt", tipo_accion, "Relevo solicitado")
 
 
-def obtener_configuracion_horario(dia_semana, tipo_accion):
-    # Horario unificado todos los días hábiles (Lunes a Viernes): 09:00 a 18:00
-    if tipo_accion == "ENTRADA":
-        return {
-            "objetivo_h": 8, "objetivo_m": 58,
-            "inicio_espera_h": 7, "inicio_espera_m": 30,
-            "limite_h": 13, "limite_m": 0,
-        }
-    else:
-        return {
-            "objetivo_h": 18, "objetivo_m": 1,
-            "inicio_espera_h": 16, "inicio_espera_m": 30,
-            "limite_h": 23, "limite_m": 30,
-        }
+# Horario unificado todos los días hábiles (lunes a viernes): 09:00 a 18:00
+CONFIGURACION_HORARIO = {
+    "ENTRADA": {"objetivo": (8, 58), "inicio_espera": (7, 30), "limite": (13, 0)},
+    "SALIDA": {"objetivo": (18, 1), "inicio_espera": (16, 30), "limite": (23, 30)},
+}
 
 
 def validar_y_esperar_horario(tipo_accion, modo_prueba=False, forzar_hora=False):
@@ -85,17 +97,14 @@ def validar_y_esperar_horario(tipo_accion, modo_prueba=False, forzar_hora=False)
         return "EJECUTAR"
 
     ahora = ahora_chile()
-    cfg = obtener_configuracion_horario(ahora.weekday(), tipo_accion)
+    cfg = CONFIGURACION_HORARIO[tipo_accion]
 
-    inicio_espera = ahora.replace(
-        hour=cfg["inicio_espera_h"], minute=cfg["inicio_espera_m"], second=0, microsecond=0
-    )
-    hora_objetivo = ahora.replace(
-        hour=cfg["objetivo_h"], minute=cfg["objetivo_m"], second=0, microsecond=0
-    )
-    hora_limite = ahora.replace(
-        hour=cfg["limite_h"], minute=cfg["limite_m"], second=59, microsecond=0
-    )
+    def a_hora(hm, segundo=0):
+        return ahora.replace(hour=hm[0], minute=hm[1], second=segundo, microsecond=0)
+
+    inicio_espera = a_hora(cfg["inicio_espera"])
+    hora_objetivo = a_hora(cfg["objetivo"])
+    hora_limite = a_hora(cfg["limite"], 59)
 
     if ahora < inicio_espera or ahora > hora_limite:
         log(
@@ -107,24 +116,19 @@ def validar_y_esperar_horario(tipo_accion, modo_prueba=False, forzar_hora=False)
     if ahora < hora_objetivo:
         segundos_restantes = (hora_objetivo - ahora).total_seconds()
         log(
-            f"Dentro de ventana anticipada para {tipo_accion}. "
+            f"Dentro de la ventana anticipada para {tipo_accion}. "
             f"Hora objetivo: {hora_objetivo.strftime('%H:%M:%S')} "
-            f"(faltan {int(segundos_restantes)}s)."
+            f"(faltan {int(segundos_restantes)} s)."
         )
         if segundos_restantes > MAX_SEGUNDOS_ESPERA_POR_JOB:
-            log(f"Espera supera {MAX_SEGUNDOS_ESPERA_POR_JOB}s; reteniendo tramo de {SEGUNDOS_TRAMO_RELEVO}s para relevo.")
-            fin_tramo = time.time() + SEGUNDOS_TRAMO_RELEVO
-            while time.time() < fin_tramo:
-                time.sleep(min(30, max(1, fin_tramo - time.time())))
+            log(f"La espera supera {MAX_SEGUNDOS_ESPERA_POR_JOB} s; se retiene un tramo de {SEGUNDOS_TRAMO_RELEVO} s antes del relevo.")
+            time.sleep(SEGUNDOS_TRAMO_RELEVO)
             solicitar_relevo_workflow(tipo_accion)
             return "RELEVO"
 
-        while True:
-            actual = ahora_chile()
-            restante = (hora_objetivo - actual).total_seconds()
-            if restante <= 0:
-                break
-            time.sleep(min(5, max(0.5, restante)))
+        restante = (hora_objetivo - ahora_chile()).total_seconds()
+        if restante > 0:
+            time.sleep(restante)
 
     log(f"Hora objetivo alcanzada para {tipo_accion}. Iniciando marcaje.")
     return "EJECUTAR"
@@ -132,8 +136,7 @@ def validar_y_esperar_horario(tipo_accion, modo_prueba=False, forzar_hora=False)
 
 def buscar_boton_activo(driver, sentido):
     selector = f"button[ic-post-to*='sentido={sentido}']"
-    botones = driver.find_elements(By.CSS_SELECTOR, selector)
-    for b in botones:
+    for b in driver.find_elements(By.CSS_SELECTOR, selector):
         try:
             deshabilitado = b.get_attribute("disabled") is not None or "disabled" in (b.get_attribute("class") or "")
             if b.is_displayed() and b.is_enabled() and not deshabilitado:
@@ -143,212 +146,257 @@ def buscar_boton_activo(driver, sentido):
     return None
 
 
-def enviar_formulario_step(driver, input_element):
-    try:
-        driver.execute_script(
-            "arguments[0].dispatchEvent(new Event('input', {bubbles: true}));"
-            "arguments[0].dispatchEvent(new Event('change', {bubbles: true}));"
-            "arguments[0].dispatchEvent(new Event('blur', {bubbles: true}));",
-            input_element,
-        )
-    except Exception:
-        pass
-    time.sleep(0.4)
-    botones_submit = driver.find_elements(
-        By.CSS_SELECTOR, "input[type='submit'][name='commit'], input[type='submit'], button[type='submit']"
-    )
-    for btn in botones_submit:
+def buscar_visible(driver, selector):
+    for c in driver.find_elements(By.CSS_SELECTOR, selector):
         try:
-            if btn.is_displayed() and btn.is_enabled():
-                btn.click()
-                return
+            if c.is_displayed() and c.is_enabled():
+                return c
         except Exception:
+            continue
+    return None
+
+
+def en_pagina_login(driver):
+    url = driver.current_url
+    return any(r in url for r in RUTAS_LOGIN)
+
+
+def portal_listo(driver):
+    return "static_pages/portal" in driver.current_url or bool(driver.find_elements(By.CSS_SELECTOR, SELECTOR_BOTONES))
+
+
+def enviar_formulario(driver, campo=None):
+    try:
+        return bool(driver.execute_script(JS_ENVIAR_FORMULARIO, campo))
+    except Exception:
+        if campo is not None:
+            campo.send_keys(Keys.RETURN)
+            return True
+        return False
+
+
+def esperar(driver, condicion, segundos, reintento=None, cada=None):
+    """Sondea `condicion` cada SONDEO s; si se entrega `reintento`, lo ejecuta cada `cada` s sin éxito."""
+    fin = time.monotonic() + segundos
+    proximo_reintento = time.monotonic() + cada if reintento and cada else None
+    while True:
+        try:
+            resultado = condicion(driver)
+            if resultado:
+                return resultado
+        except WebDriverException:
+            pass
+        ahora = time.monotonic()
+        if ahora >= fin:
+            return None
+        if proximo_reintento and ahora >= proximo_reintento:
             try:
-                driver.execute_script("arguments[0].click();", btn)
-                return
+                reintento()
             except Exception:
-                continue
-    input_element.send_keys(Keys.RETURN)
+                pass
+            proximo_reintento = ahora + cada
+        time.sleep(SONDEO)
 
 
-def ejecutar_intento_buk(url_buk, usuario_buk, clave_buk, tipo_accion, modo_prueba):
-    parsed = urlparse(url_buk)
-    host_buk = parsed.hostname or ""
-    base_url = f"{parsed.scheme}://{host_buk}" if host_buk else ""
+def esperar_host(host, intentos=30):
+    for _ in range(intentos):
+        try:
+            socket.create_connection((host, 443), timeout=3).close()
+            return
+        except Exception:
+            time.sleep(2)
 
+
+def crear_driver():
     opts = Options()
-    opts.add_argument("--headless=new")
-    opts.add_argument("--disable-gpu")
-    opts.add_argument("--no-sandbox")
-    opts.add_argument("--disable-dev-shm-usage")
-    opts.add_argument("--window-size=1366,768")
-    opts.add_argument(
+    opts.page_load_strategy = "eager"
+    for arg in (
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-extensions",
+        "--no-first-run",
+        "--window-size=1366,768",
         "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    )
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    ):
+        opts.add_argument(arg)
     opts.add_experimental_option("prefs", {
         "profile.default_content_setting_values.geolocation": 1,
-        "profile.default_content_setting_values.notifications": 2
+        "profile.default_content_setting_values.notifications": 2,
+        "profile.managed_default_content_settings.images": 2,
     })
 
-    if host_buk:
-        for _ in range(30):
-            try:
-                socket.create_connection((host_buk, 443), timeout=3)
-                break
-            except Exception:
-                time.sleep(2)
+    # En GitHub Actions el chromedriver ya viene instalado; usarlo evita la descarga de Selenium Manager.
+    ruta_driver = os.environ.get("CHROMEWEBDRIVER", "")
+    ejecutable = os.path.join(ruta_driver, "chromedriver") if ruta_driver else ""
+    servicio = Service(executable_path=ejecutable) if ejecutable and os.path.isfile(ejecutable) else Service()
 
-    driver = webdriver.Chrome(options=opts)
+    driver = webdriver.Chrome(options=opts, service=servicio)
     driver.set_page_load_timeout(45)
     driver.execute_cdp_cmd("Emulation.setGeolocationOverride", {
         "latitude": -33.4489,
         "longitude": -70.6693,
-        "accuracy": 50
+        "accuracy": 50,
     })
+    return driver
 
-    try:
-        log("Abriendo portal de asistencia...")
-        driver.get(url_buk)
-        wait = WebDriverWait(driver, 35)
 
-        email_input = wait.until(EC.element_to_be_clickable((By.ID, "user_email")))
+class SesionBuk:
+    """Mantiene un único navegador y una única sesión de Buk, reutilizados en todos los intentos."""
+
+    def __init__(self, url_buk, usuario, clave):
+        self.url_buk = url_buk
+        self.usuario = usuario
+        self.clave = clave
+        parsed = urlparse(url_buk)
+        self.host = parsed.hostname or ""
+        self.base_url = f"{parsed.scheme}://{parsed.netloc}" if self.host else ""
+        self.url_portal = f"{self.base_url}/static_pages/portal" if self.base_url else ""
+        self.driver = None
+        self.sesion_iniciada = False
+
+    def obtener_driver(self):
+        if self.driver is not None:
+            try:
+                _ = self.driver.current_url
+                return self.driver
+            except WebDriverException:
+                log("El navegador anterior dejó de responder; se creará uno nuevo.")
+                self.cerrar()
+        if self.host:
+            esperar_host(self.host)
+        self.driver = crear_driver()
+        self.sesion_iniciada = False
+        return self.driver
+
+    def cerrar(self):
+        if self.driver is not None:
+            try:
+                self.driver.quit()
+            except Exception:
+                pass
+        self.driver = None
+        self.sesion_iniciada = False
+
+    def abrir_portal(self):
+        driver = self.obtener_driver()
+
+        if self.sesion_iniciada and self.url_portal:
+            log("Reutilizando la sesión abierta; recargando el portal...")
+            try:
+                driver.get(self.url_portal)
+                if not en_pagina_login(driver) and esperar(driver, portal_listo, 20):
+                    return driver
+            except WebDriverException as e:
+                log(f"No se pudo recargar el portal: {e.msg}")
+            log("La sesión expiró; se iniciará sesión nuevamente.")
+            self.sesion_iniciada = False
+
+        self.iniciar_sesion(driver)
+        return driver
+
+    def iniciar_sesion(self, driver):
+        log("Abriendo el portal de asistencia...")
+        driver.get(self.url_buk)
+
+        email_clickable = EC.element_to_be_clickable((By.ID, "user_email"))
+        email_input = esperar(driver, lambda d: (not en_pagina_login(d) and portal_listo(d)) or email_clickable(d), 35)
+        if email_input is True:
+            self.sesion_iniciada = True
+            log("La sesión seguía activa; portal cargado sin volver a iniciar sesión.")
+            return
+        if not email_input:
+            raise RuntimeError("No apareció el campo de usuario en la página de inicio de sesión.")
         email_input.clear()
-        email_input.send_keys(usuario_buk)
-        enviar_formulario_step(driver, email_input)
+        email_input.send_keys(self.usuario)
+        enviar_formulario(driver, email_input)
 
-        pwd_input = None
-        for seg in range(35):
-            time.sleep(1)
-            campos_pwd = driver.find_elements(By.CSS_SELECTOR, "input[type='password'], #user_password")
-            for c in campos_pwd:
-                try:
-                    if c.is_displayed() and c.is_enabled():
-                        pwd_input = c
-                        break
-                except Exception:
-                    continue
-            if pwd_input:
-                break
-            if seg in (6, 15):
-                try:
-                    log("Reintentando envío del paso de usuario...")
-                    driver.execute_script(
-                        "var b = document.querySelector(\"input[type='submit'][name='commit'], input[type='submit']\");"
-                        "if (b) { b.removeAttribute('disabled'); b.click(); } else { var f = document.querySelector('form'); if (f) f.submit(); }"
-                    )
-                except Exception:
-                    pass
+        def reintentar_usuario():
+            log("Reintentando el envío del paso de usuario...")
+            enviar_formulario(driver)
 
+        pwd_input = esperar(
+            driver, lambda d: buscar_visible(d, SELECTOR_PASSWORD), 35,
+            reintento=reintentar_usuario, cada=8,
+        )
         if not pwd_input:
             raise RuntimeError("No apareció el campo de contraseña tras enviar el usuario.")
 
         pwd_input.clear()
-        pwd_input.send_keys(clave_buk)
-        enviar_formulario_step(driver, pwd_input)
+        pwd_input.send_keys(self.clave)
+        enviar_formulario(driver, pwd_input)
 
-        portal_cargado = False
-        for seg in range(40):
-            time.sleep(1)
-            url_actual = driver.current_url
-            if "static_pages/portal" in url_actual or driver.find_elements(By.CSS_SELECTOR, "button[ic-post-to*='sentido=']"):
-                portal_cargado = True
-                break
-            if seg == 10 and ("/users/login" in url_actual or "/users/sign_in" in url_actual):
-                try:
-                    log("Reintentando envío de formulario de contraseña...")
-                    driver.execute_script(
-                        "var b = document.querySelector(\"input[type='submit'][name='commit'], input[type='submit']\");"
-                        "if (b) { b.removeAttribute('disabled'); b.click(); } else { var f = document.querySelector('form'); if (f) f.submit(); }"
-                    )
-                except Exception:
-                    pass
-            elif seg == 15 and "/users/login" not in url_actual and "/users/sign_in" not in url_actual and base_url:
-                driver.get(f"{base_url}/static_pages/portal")
+        def reintentar_clave():
+            if en_pagina_login(driver):
+                log("Reintentando el envío del formulario de contraseña...")
+                enviar_formulario(driver)
+            elif self.url_portal:
+                driver.get(self.url_portal)
 
-        if not portal_cargado:
+        if not esperar(driver, portal_listo, 40, reintento=reintentar_clave, cada=10):
             raise RuntimeError("No se logró cargar el portal de asistencia tras iniciar sesión.")
 
+        self.sesion_iniciada = True
         log("Sesión iniciada correctamente.")
 
-        try:
-            WebDriverWait(driver, 20).until(
-                EC.presence_of_element_located((By.CSS_SELECTOR, "button[ic-post-to*='sentido=']"))
-            )
-        except Exception:
-            pass
-        time.sleep(5)
 
-        boton_objetivo = buscar_boton_activo(driver, tipo_accion)
-        sentido_opuesto = "SALIDA" if tipo_accion == "ENTRADA" else "ENTRADA"
-        boton_opuesto = buscar_boton_activo(driver, sentido_opuesto)
+def ejecutar_intento_buk(sesion, tipo_accion, modo_prueba):
+    driver = sesion.abrir_portal()
+    sentido_opuesto = "SALIDA" if tipo_accion == "ENTRADA" else "ENTRADA"
 
-        if not boton_objetivo:
-            if boton_opuesto:
-                log(f"El botón {tipo_accion} ya está deshabilitado y {sentido_opuesto} está activo (marcaje ya realizado).")
-                if modo_prueba:
-                    return True, False
-                return True, True
-            raise RuntimeError(f"No se encontró botón activo para {tipo_accion}.")
+    # Espera a que alguno de los dos botones esté activo, en lugar de una pausa fija.
+    esperar(
+        driver,
+        lambda d: buscar_boton_activo(d, tipo_accion) or buscar_boton_activo(d, sentido_opuesto),
+        20,
+    )
 
-        log(f"Botón activo encontrado para {tipo_accion}.")
-        if modo_prueba:
-            log(f"Modo prueba (--test) activo: se verificó botón {tipo_accion} sin hacer clic.")
-            return True, False
+    boton_objetivo = buscar_boton_activo(driver, tipo_accion)
+    if not boton_objetivo:
+        if buscar_boton_activo(driver, sentido_opuesto):
+            log(f"El botón {tipo_accion} ya está deshabilitado y {sentido_opuesto} está activo (marcaje ya realizado).")
+            return True, not modo_prueba
+        raise RuntimeError(f"No se encontró un botón activo para {tipo_accion}.")
 
-        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", boton_objetivo)
-        time.sleep(1)
-        try:
-            boton_objetivo.click()
-            log(f"Clic enviado al botón {tipo_accion}.")
-        except Exception:
-            driver.execute_script("arguments[0].click();", boton_objetivo)
-            log(f"Clic JS enviado al botón {tipo_accion}.")
+    log(f"Botón activo encontrado para {tipo_accion}.")
+    if modo_prueba:
+        log(f"Modo prueba (--test) activo: se verificó el botón {tipo_accion} sin hacer clic.")
+        return True, False
 
-        confirmado = False
-        for seg in range(15):
-            time.sleep(1)
-            sigue_activo = buscar_boton_activo(driver, tipo_accion)
-            opuesto_activo = buscar_boton_activo(driver, sentido_opuesto)
-            if not sigue_activo or opuesto_activo:
-                confirmado = True
-                log(f"Cambio de estado confirmado en DOM tras {seg + 1}s.")
-                break
-            if seg == 7 and sigue_activo:
-                try:
-                    driver.execute_script("arguments[0].click();", sigue_activo)
-                    log(f"Reintento de clic JS enviado al botón {tipo_accion}.")
-                except Exception:
-                    pass
+    driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", boton_objetivo)
+    try:
+        boton_objetivo.click()
+        log(f"Clic enviado al botón {tipo_accion}.")
+    except WebDriverException:
+        driver.execute_script("arguments[0].click();", boton_objetivo)
+        log(f"Clic JS enviado al botón {tipo_accion}.")
 
-        time.sleep(5)
-        if not confirmado and buscar_boton_activo(driver, tipo_accion) and not buscar_boton_activo(driver, sentido_opuesto):
-            raise RuntimeError(f"El botón {tipo_accion} permaneció activo tras el clic; reintentando marcaje.")
+    def estado_cambiado(d):
+        return not buscar_boton_activo(d, tipo_accion) or buscar_boton_activo(d, sentido_opuesto)
 
-        log(f"Marcaje de {tipo_accion} completado exitosamente.")
-        return True, True
+    inicio = time.monotonic()
+    confirmado = esperar(driver, estado_cambiado, 8)
+    if not confirmado:
+        boton = buscar_boton_activo(driver, tipo_accion)
+        if boton:
+            try:
+                driver.execute_script("arguments[0].click();", boton)
+                log(f"Reintento de clic JS enviado al botón {tipo_accion}.")
+            except WebDriverException:
+                pass
+        confirmado = esperar(driver, estado_cambiado, 12)
 
-    finally:
-        driver.quit()
+    if not confirmado:
+        raise RuntimeError(f"El botón {tipo_accion} permaneció activo tras el clic; reintentando marcaje.")
+
+    log(f"Cambio de estado confirmado en el DOM tras {time.monotonic() - inicio:.1f} s.")
+    log(f"Marcaje de {tipo_accion} completado exitosamente.")
+    return True, True
 
 
-def ejecutar_automatizacion_marcaje(accion_forzada=None, modo_prueba=False, ignorar_feriados=False, forzar_hora=False):
-    url_buk = obtener_url_portal()
-    usuario_buk = os.environ.get("BUK_USER")
-    clave_buk = os.environ.get("BUK_PASS")
-
-    if not usuario_buk or not clave_buk:
-        log("Error: Variables BUK_USER o BUK_PASS no configuradas en GitHub Secrets.")
-        return False
-
-    parsed = urlparse(url_buk)
-    enmascarar_en_github([
-        usuario_buk,
-        clave_buk,
-        url_buk,
-        parsed.hostname or "",
-    ])
-
+def leer_argumentos(accion_forzada, modo_prueba, ignorar_feriados, forzar_hora):
     for arg in sys.argv[1:]:
         arg_lower = arg.lower()
         if arg_lower in ("--dry-run", "--test", "-t"):
@@ -361,6 +409,23 @@ def ejecutar_automatizacion_marcaje(accion_forzada=None, modo_prueba=False, igno
             ignorar_feriados = True
         elif arg_lower in ("--forzar-hora", "--ahora", "-f"):
             forzar_hora = True
+    return accion_forzada, modo_prueba, ignorar_feriados, forzar_hora
+
+
+def ejecutar_automatizacion_marcaje(accion_forzada=None, modo_prueba=False, ignorar_feriados=False, forzar_hora=False):
+    url_buk = obtener_url_portal()
+    usuario_buk = os.environ.get("BUK_USER")
+    clave_buk = os.environ.get("BUK_PASS")
+
+    if not usuario_buk or not clave_buk:
+        log("Error: las variables BUK_USER o BUK_PASS no están configuradas en GitHub Secrets.")
+        return False
+
+    enmascarar_en_github([usuario_buk, clave_buk, url_buk, urlparse(url_buk).hostname or ""])
+
+    accion_forzada, modo_prueba, ignorar_feriados, forzar_hora = leer_argumentos(
+        accion_forzada, modo_prueba, ignorar_feriados, forzar_hora
+    )
 
     ahora = ahora_chile()
     hoy = ahora.date()
@@ -373,34 +438,30 @@ def ejecutar_automatizacion_marcaje(accion_forzada=None, modo_prueba=False, igno
     if accion_forzada:
         tipo_accion = accion_forzada.upper()
     else:
-        hora = ahora.hour
-        if 2 <= hora < 12:
-            tipo_accion = "ENTRADA"
-        elif 12 <= hora < 23:
-            tipo_accion = "SALIDA"
-        else:
-            tipo_accion = "SALIDA" if hora >= 12 else "ENTRADA"
+        tipo_accion = "SALIDA" if ahora.hour >= 12 else "ENTRADA"
 
     estado_ventana = validar_y_esperar_horario(tipo_accion, modo_prueba=modo_prueba, forzar_hora=forzar_hora)
     if estado_ventana in ("OMITIR", "RELEVO"):
         return True
 
-    max_intentos = 3 if not modo_prueba else 1
+    max_intentos = 1 if modo_prueba else 3
     exito = False
     marcaje_confirmado = False
+    sesion = SesionBuk(url_buk, usuario_buk, clave_buk)
 
-    for intento in range(1, max_intentos + 1):
-        try:
-            log(f"Intento {intento}/{max_intentos} para {tipo_accion} (modo_prueba={modo_prueba})...")
-            exito, marcaje_confirmado = ejecutar_intento_buk(
-                url_buk, usuario_buk, clave_buk, tipo_accion, modo_prueba
-            )
-            break
-        except Exception as e:
-            log(f"Error en intento {intento}/{max_intentos}: {e}")
-            exito = False
-            if intento < max_intentos:
-                time.sleep(10)
+    try:
+        for intento in range(1, max_intentos + 1):
+            try:
+                log(f"Intento {intento}/{max_intentos} para {tipo_accion} (modo_prueba={modo_prueba})...")
+                exito, marcaje_confirmado = ejecutar_intento_buk(sesion, tipo_accion, modo_prueba)
+                break
+            except Exception as e:
+                log(f"Error en el intento {intento}/{max_intentos}: {e}")
+                exito = False
+                if intento < max_intentos:
+                    time.sleep(5)
+    finally:
+        sesion.cerrar()
 
     if exito and marcaje_confirmado and not modo_prueba:
         marcar_exito_diario(tipo_accion)
@@ -409,6 +470,5 @@ def ejecutar_automatizacion_marcaje(accion_forzada=None, modo_prueba=False, igno
 
 
 if __name__ == "__main__":
-    resultado = ejecutar_automatizacion_marcaje()
-    if not resultado:
+    if not ejecutar_automatizacion_marcaje():
         sys.exit(1)
